@@ -1,0 +1,123 @@
+##full code flow, step by step
+
+Here is the complete journey from PDF to answer:
+
+### Step 1 — `init_llm()` : Loading the brain and the memory
+```
+┌─────────────────────────────────────────────────────┐
+│                     init_llm()                      │
+│                                                     │
+│  1. Loads Mistral-7B  →  the "brain" (llm_hub)      │
+│                                                     │
+│  2. Loads MiniLM      →  the "memory encoder"       │
+│                           (embeddings)              │
+└─────────────────────────────────────────────────────┘
+```
+
+These two models do **very different jobs**:
+- **Mistral** → generates human-like answers
+- **MiniLM** → converts text into vectors (numbers) for similarity search. It never generates answers, it only "understands" meaning mathematically
+
+---
+
+### Step 2 — `process_document()` : Reading and indexing the PDF
+```
+PDF File
+   │
+   ▼
+PyPDFLoader          → reads all pages into raw text
+   │
+   ▼
+RecursiveCharacterTextSplitter  → cuts text into chunks
+   │                              (1024 chars, 64 overlap)
+   │
+   │   Why overlap? So context isn't lost at chunk boundaries:
+   │   [...end of chunk 1 | 64 shared chars | start of chunk 2...]
+   │
+   ▼
+HuggingFaceEmbeddings (MiniLM)  → converts each chunk into a vector
+   │
+   │   "The cat sat"  →  [0.23, -0.11, 0.87, ...]  (384 numbers)
+   │
+   ▼
+Chroma Vector Store  → saves all vectors in a searchable database
+```
+
+At this point your PDF is fully indexed in memory as mathematical vectors.
+
+---
+
+### Step 3 — `process_prompt()` : Answering a question
+
+This is the most important part. When you type a question, **4 things happen**:
+```
+Your question: "What are the main findings?"
+        │
+        ▼
+┌───────────────────────────────────────┐
+│  1. EMBED the question                │
+│                                       │
+│  MiniLM converts your question        │
+│  into a vector, same space as chunks  │
+│                                       │
+│  "What are the main findings?"        │
+│      →  [0.31, -0.09, 0.74, ...]      │
+└───────────────────────────────────────┘
+        │
+        ▼
+┌───────────────────────────────────────┐
+│  2. RETRIEVE relevant chunks (MMR)    │
+│                                       │
+│  Chroma compares your question vector │
+│  against all chunk vectors            │
+│                                       │
+│  MMR picks 6 chunks that are:         │
+│  - Similar to your question    ✓      │
+│  - Diverse from each other     ✓      │
+│    (lambda_mult=0.25 → very diverse)  │
+└───────────────────────────────────────┘
+        │
+        ▼
+┌───────────────────────────────────────┐
+│  3. BUILD the prompt                  │
+│                                       │
+│  LangChain stuffs everything into     │
+│  your template:                       │
+│                                       │
+│  <s>[INST]                            │
+│  Context: chunk1 chunk2 ... chunk6    │
+│  Question: What are the findings?     │
+│  [/INST]                              │
+└───────────────────────────────────────┘
+        │
+        ▼
+┌───────────────────────────────────────┐
+│  4. GENERATE the answer               │
+│                                       │
+│  Mistral receives the prompt and      │
+│  generates only new tokens after      │
+│  [/INST]  (because return_full_text   │
+│  =False)                              │
+│                                       │
+│  → "The main findings are..."         │
+└───────────────────────────────────────┘
+```
+
+---
+
+### Why MiniLM and Mistral are both needed
+
+This is the key insight people often miss:
+
+| | MiniLM | Mistral |
+|---|---|---|
+| **Job** | Find relevant chunks | Generate the answer |
+| **Input** | Text | Text + Context |
+| **Output** | Vectors (numbers) | Human language |
+| **Can answer questions?** | ❌ No | ✅ Yes |
+| **Can search documents?** | ✅ Yes | ❌ Too slow/expensive |
+
+Mistral alone would have to read the **entire PDF every time** you ask a question — extremely slow and expensive. MiniLM does the fast searching so Mistral only sees the **6 most relevant chunks**, not the whole document.
+
+---
+# okay so 
